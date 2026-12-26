@@ -1,4 +1,4 @@
-# Automatic Plugin Updater 2.0 test guide
+# Automatic Plugin Updater 2.1 test guide
 
 Test release candidates on a non-production server and keep
 your existing `AutomaticPluginUpdater.cs` somewhere outside the Oxide plugin
@@ -12,6 +12,7 @@ directory before installing it.
 - Search and download requests are serialised, eight seconds apart by default.
 - HTTP 429, timeout, and server errors retry with exponential backoff.
 - HTML/error responses and implausible C# files are rejected before disk staging.
+- Downloads must match the manifest SHA-1 checksum before staging.
 
 Existing v1.5.5 and earlier v2 configuration files are migrated to the grouped
 v2 format when the configuration is saved.
@@ -50,7 +51,9 @@ update *
 
 1. Load the updater and confirm that it compiles without errors.
 2. Inspect the regenerated config. Leave the default update policy set to `Stage`.
-3. Run `apu check PluginName` for one known uMod plugin.
+3. Run `apu check Vanish` for a public manifest. Confirm the result links to
+   `https://oxidemod.com/resources/vanish`.
+   Run `apu check AdminMenu` and confirm the informational missing-manifest result.
 4. Use `apu status` while it runs.
 5. Confirm an available update appears in `plugin_updates` and that the
    currently loaded plugin file was not modified.
@@ -83,5 +86,5 @@ Use `Install` only after staging and apply have been proven on the test server.
 ## Please capture
 
 For any failure, retain the complete compile error or console message, your
-generated configuration, Oxide/uMod version, Rust server version, and the name
+generated configuration, Oxide version, Rust server version, and the name
 of the plugin being checked. Do not include a Discord webhook URL in reports.

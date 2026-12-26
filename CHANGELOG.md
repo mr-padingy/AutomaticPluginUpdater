@@ -1,5 +1,15 @@
 # Changelog
 
+## 2.1.0
+
+- Updated for the OxideMod launch. Plugin and release notes links now open `oxidemod.com/resources/<slug>`.
+- Downloads are verified against the manifest SHA-1 checksum, before staging and again before applying.
+- OxideMod maintainer changes are tracked. A new maintainer's update is staged for review and confirmed with `apu apply PluginName`.
+- Full checks show progress and a short summary instead of a line per plugin.
+- Single checks show when an update is downloading, with clearer console and command messages.
+- The missing-manifest result now covers paid and private OxideMod plugins.
+- Config backups and check history use the host's own folders, so they also work on Carbon.
+
 ## 2.0.0
 
 - Replaced direct-to-live downloads with validated staging.

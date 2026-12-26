@@ -6,6 +6,8 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.RegularExpressions;
 using JetBrains.Annotations;
 using Newtonsoft.Json;
@@ -17,12 +19,15 @@ using Oxide.Core.Plugins;
 
 namespace Oxide.Plugins
 {
-    [Info("Automatic Plugin Updater", "birthdates / Mr_Padingy", "2.0.0")]
-    [Description("Safely checks, stages, and installs updates for uMod plugins.")]
+    [Info("Automatic Plugin Updater", "birthdates / Mr_Padingy", "2.1.0")]
+    [Description("Safely checks, stages, and installs updates for OxideMod plugins.")]
     public class AutomaticPluginUpdater : CovalencePlugin
     {
         private const string ManifestPluginUrl = "https://assets.umod.org/plugins/{0}.json";
+        // Legacy uMod endpoint, may stop working after the OxideMod migration
         private const string LegacySearchUrl = "https://umod.org/plugins/search.json?query={0}&page=1&sort=title&sortdir=asc";
+        private const string ResourcePageUrl = "https://oxidemod.com/resources/{0}";
+        private const string MarketplaceUrl = "https://oxidemod.com/marketplace/plugins";
         private const string Permission = "automaticpluginupdater.update";
         private const string ChatPrefix = "[Automatic Plugin Updater] ";
         private readonly Queue<Job> _queue = new Queue<Job>();
@@ -56,7 +61,7 @@ namespace Oxide.Plugins
                 ["LegacyUsage"] = "Usage: /update <*|plugin>",
                 ["CheckAllUsage"] = "Check all plugins: `apu check *`",
                 ["CheckOneUsage"] = "Check an individual plugin: `apu check PluginName`",
-                ["Status"] = "Active: {0}; queued: {1}; completed: {2}",
+                ["QueueStatus"] = "Active: {0} (queued: {1}, completed: {2})",
                 ["HelpHeader"] = "Automatic Plugin Updater commands:",
                 ["HelpCheckAll"] = "  apu check *                 Check every installed plugin",
                 ["HelpCheckOne"] = "  apu check PluginName        Check one plugin",
@@ -76,7 +81,10 @@ namespace Oxide.Plugins
                 ["QueuedOne"] = "Queued {0}.",
                 ["QueuedOrIgnored"] = "{0} is queued or ignored.",
                 ["AppliedCount"] = "Applied {0} staged update(s).",
-                ["BulkApplySummary"] = "Applied {0} staged update(s); skipped {1} requiring individual review.",
+                ["Downloading"] = "{0}: found v{1}, downloading and verifying...",
+                ["ApplyHint"] = "Review the changelog, then run `apu apply {0}`.",
+                ["StillChecking"] = "{0} is still being checked. Apply it once it shows as staged.",
+                ["BulkApplyResult"] = "Applied {0} staged update(s) (skipped {1} needing individual review).",
                 ["DiscardedCount"] = "Discarded {0} staged update(s).",
                 ["NoStaged"] = "No staged updates.",
                 ["StagedList"] = "Staged updates ({0}): {1}",
@@ -92,12 +100,12 @@ namespace Oxide.Plugins
                 ["RolledBack"] = "Rolled back {0} using {1}.",
                 ["Cancelled"] = "Cancelled {0} queued check(s).{1}",
                 ["ActiveNotCancelled"] = " The active request cannot be cancelled.",
-                ["NothingQueued"] = "No new plugin checks were queued; an existing check may already be running.",
-                ["Inventory"] = "Installed C# files: {0}; loaded: {1}; unloaded/compile-failed: {2}.",
+                ["NoChecksQueued"] = "No new plugin checks were queued (a check may already be running).",
+                ["InventorySummary"] = "Installed C# files: {0} ({1} loaded, {2} unloaded/compile-failed).",
                 ["UnavailableList"] = "Unloaded/compile-failed: {0}{1}",
                 ["Checking"] = "Checking {0} v{1} ({2}, {3}).",
                 ["InstallPolicyBlocked"] = "{0} v{1} is a {2} update. Automatic installation of {2} updates is disabled in config, so it will be staged instead.",
-                ["Retrying"] = "{0}; retrying in {1} seconds ({2}/{3}).",
+                ["RetryingCheck"] = "Retrying in {1} seconds ({0}, attempt {2}/{3}).",
                 ["PluginResult"] = "{0}: {1}.",
                 ["AuditCompleteDiscord"] = "Full check complete: {0} plugin result(s). Sending the complete Discord audit summary.",
                 ["AuditCompleteNoDiscord"] = "Full check complete: {0} plugin result(s). Discord reporting is disabled.",
@@ -174,7 +182,7 @@ namespace Oxide.Plugins
                     return QueueTarget(caller, args[1]);
                 case "status":
                 case "queue":
-                    Reply(caller, "Status", _active, _queue.Count, _results.Count);
+                    Reply(caller, "QueueStatus", _active, _queue.Count, _results.Count);
                     foreach (var item in _results.Take(10)) Reply(caller, "PluginResult", item.Key, item.Value);
                     return true;
                 case "apply":
@@ -253,10 +261,12 @@ namespace Oxide.Plugins
             var bulk = target == "*";
             var selected = target == "*" ? InstalledTargets() : InstalledTargets().Where(x =>
                 string.Equals(x.Name, target, StringComparison.OrdinalIgnoreCase) || string.Equals(x.Title, target, StringComparison.OrdinalIgnoreCase));
-            var count = 0; var skipped = 0;
+            var count = 0; var skipped = 0; var matched = 0;
             foreach (var plugin in selected)
             {
-                string error;
+                string error; matched++;
+                if (!bulk && !File.Exists(StagedPath(plugin.Name)) && (_queued.Contains(plugin.Name) || string.Equals(_active, plugin.Name, StringComparison.OrdinalIgnoreCase)))
+                { Reply(caller, "StillChecking", plugin.Name); continue; }
                 if (Apply(plugin, out error, bulk)) count++;
                 else if (bulk)
                 {
@@ -264,8 +274,9 @@ namespace Oxide.Plugins
                 }
                 else Reply(caller, "ApplyFailed", error);
             }
-            if (bulk) Reply(caller, "BulkApplySummary", count, skipped);
-            else Reply(caller, "AppliedCount", count);
+            if (bulk) Reply(caller, "BulkApplyResult", count, skipped);
+            else if (matched == 0) Reply(caller, "PluginNotFound", target);
+            else if (count > 0) Reply(caller, "AppliedCount", count);
             return count > 0;
         }
 
@@ -282,7 +293,7 @@ namespace Oxide.Plugins
             if (target != "*" && !TryFindTarget(target, out plugin)) { Reply(caller, "PluginNotFound", target); return false; }
             var files = target == "*" ? (Directory.Exists(StagingDirectory) ? Directory.GetFiles(StagingDirectory, "*.cs") : new string[0]) : new[] { StagedPath(plugin.Name) };
             var removed = 0;
-            foreach (var file in files) { try { if (File.Exists(file)) { File.Delete(file); removed++; } } catch (Exception ex) { Reply(caller, "DiscardFailed", Path.GetFileName(file), ex.Message); } }
+            foreach (var file in files) { try { if (File.Exists(file)) { File.Delete(file); TryDelete(Path.ChangeExtension(file, ".sha1")); TryDelete(Path.ChangeExtension(file, ".maintainer")); removed++; } } catch (Exception ex) { Reply(caller, "DiscardFailed", Path.GetFileName(file), ex.Message); } }
             Reply(caller, "DiscardedCount", removed);
             return removed > 0;
         }
@@ -351,7 +362,7 @@ namespace Oxide.Plugins
             if (audit != null)
             {
                 audit.Expected = count;
-                if (count == 0) { _audits.Remove(audit.Id); Reply(caller, "NothingQueued"); }
+                if (count == 0) { _audits.Remove(audit.Id); Reply(caller, "NoChecksQueued"); }
                 else
                 {
                     _state.Audit = new PersistentAudit
@@ -364,7 +375,7 @@ namespace Oxide.Plugins
                 }
             }
             else if (_config.Verbose && _lastRecentSkips > 0)
-                Puts("Automatic scan queued {0} plugin(s); skipped {1} recently checked plugin(s).", count, _lastRecentSkips);
+                Puts("Automatic scan queued {0} plugin(s) (skipped {1} checked recently).", count, _lastRecentSkips);
             return count;
         }
 
@@ -374,7 +385,7 @@ namespace Oxide.Plugins
             var installed = Directory.Exists(directory) ? Directory.GetFiles(directory, "*.cs", SearchOption.TopDirectoryOnly) : new string[0];
             var loaded = new HashSet<string>(plugins.GetAll().Where(IsPhysicalPlugin).Select(x => Path.GetFileName(PluginFilePath(x))), StringComparer.OrdinalIgnoreCase);
             var unavailable = installed.Where(x => !loaded.Contains(Path.GetFileName(x))).Select(Path.GetFileNameWithoutExtension).OrderBy(x => x).ToArray();
-            Reply(caller, "Inventory", installed.Length, loaded.Count, unavailable.Length);
+            Reply(caller, "InventorySummary", installed.Length, loaded.Count, unavailable.Length);
             if (unavailable.Length > 0) Reply(caller, "UnavailableList", string.Join(", ", unavailable.Take(20).ToArray()), unavailable.Length > 20 ? " ..." : "");
         }
 
@@ -398,7 +409,7 @@ namespace Oxide.Plugins
                     yield return parsed;
                 }
                 else if (hasLoaded) yield return TargetFromLoaded(loaded);
-                else { _lastMetadataFailures++; PrintWarning("Skipping {0}; could not read a valid [Info] attribute.", Path.GetFileName(file)); }
+                else { _lastMetadataFailures++; PrintWarning("Skipping {0} (could not read a valid [Info] attribute).", Path.GetFileName(file)); }
             }
         }
 
@@ -489,7 +500,7 @@ namespace Oxide.Plugins
                 PrintWarning("{0}: file is v{1}, but Oxide still has v{2} loaded. Using the file version for this check.", job.Target.Name, job.Target.Version, job.Target.LoadedVersion);
             }
             if (job.AuditId == 0) Reply(job.Caller, "Checking", job.Target.Name, job.Target.Version, job.Target.IsLoaded ? "loaded" : "unloaded", job.Policy);
-            if (_config.Verbose && job.Caller == null) Puts("Checking {0} v{1} ({2}, {3}, source: {4}).", job.Target.Name, job.Target.Version, job.Target.IsLoaded ? "loaded" : "unloaded", job.Policy, job.UseLegacySearch ? "legacy search" : "static manifest");
+            if (_config.Verbose && job.Caller == null && job.AuditId == 0) Puts("Checking {0} v{1} ({2}, {3}, source: {4}).", job.Target.Name, job.Target.Version, job.Target.IsLoaded ? "loaded" : "unloaded", job.Policy, job.UseLegacySearch ? "legacy search" : "static manifest");
             webrequest.Enqueue(url, "", (code, body) => SearchComplete(job, code, body), this, RequestMethod.GET);
         }
 
@@ -509,7 +520,7 @@ namespace Oxide.Plugins
                 }
                 if (!job.UseLegacySearch && code == 404)
                 {
-                    Complete(job, "No public uMod manifest found; plugin may be private, removed, or not published on uMod");
+                    Complete(job, "No public OxideMod manifest (may be paid, private or unpublished)");
                     return;
                 }
                 Complete(job, sourceName + " failed: HTTP " + code);
@@ -536,6 +547,7 @@ namespace Oxide.Plugins
                 }
                 Complete(job, error); return;
             }
+            TrackMaintainer(job, found);
             if (SameVersion(found.Version, job.Target.Version)) { Complete(job, "Up to date at v" + job.Target.Version); return; }
             var type = UpdateKind(found.Version, job.Target.Version);
             bool allowed;
@@ -543,16 +555,24 @@ namespace Oxide.Plugins
             if (type == UpdateType.Backward)
             {
                 job.Result = found;
-                var warning = "Remote v" + found.Version + " is older than local v" + job.Target.Version + ". Downgrade blocked; this may indicate a public/private plugin identity collision.";
+                var warning = "Downgrade blocked (remote v" + found.Version + " is older than local v" + job.Target.Version + ", possible public/private plugin identity collision).";
                 Notify(job, warning, DiscordEvent.Blocked);
                 Complete(job, "[Safety] " + warning);
                 return;
             }
             job.Advisory = VersionAdvisory(job.Target.Version, found.Version, type);
+            if (job.PreviousMaintainer != null)
+            {
+                var note = "maintainer changed from '" + job.PreviousMaintainer + "' to '" + found.Author + "', check the plugin page";
+                job.Advisory = string.IsNullOrWhiteSpace(job.Advisory) ? note : job.Advisory + ", " + note;
+                if (job.Policy == UpdatePolicy.Install) job.Policy = UpdatePolicy.Stage;
+                if (job.AuditId == 0) PrintWarning("{0}: OxideMod maintainer changed from '{1}' to '{2}' ({3}). The update will be staged for review.",
+                    job.Target.Name, job.PreviousMaintainer, found.Author, string.IsNullOrWhiteSpace(found.Slug) ? MarketplaceUrl : string.Format(ResourcePageUrl, found.Slug));
+            }
             if (job.Policy == UpdatePolicy.Ignore)
-            { job.Result = found; Complete(job, "v" + found.Version + " available; ignored by configured policy"); return; }
+            { job.Result = found; Complete(job, "v" + found.Version + " available (ignored by policy)"); return; }
             if (job.Policy == UpdatePolicy.Notify)
-            { job.Result = found; Notify(job, "v" + found.Version + " is available.", DiscordEvent.Available); Complete(job, "v" + found.Version + " available; notify only"); return; }
+            { job.Result = found; Notify(job, "v" + found.Version + " is available.", DiscordEvent.Available); Complete(job, "v" + found.Version + " available (notify only)"); return; }
             if (job.Policy == UpdatePolicy.Install && !installationAllowed)
             {
                 job.Policy = UpdatePolicy.Stage;
@@ -561,12 +581,23 @@ namespace Oxide.Plugins
                 Reply(job.Caller, "InstallPolicyBlocked", job.Target.Name, found.Version, type);
             }
             job.Result = found; job.Attempts = 0;
+            if (job.AuditId == 0) Reply(job.Caller, "Downloading", job.Target.Name, found.Version);
             _busy = true;
             _queueTimer = timer.Once(Math.Max(0.1f, _config.RequestSeconds), () =>
             {
                 _queueTimer = null;
                 Download(job);
             });
+        }
+
+        // First sighting is the baseline, a later change needs an explicit apply
+        private void TrackMaintainer(Job job, SearchResult found)
+        {
+            if (string.IsNullOrWhiteSpace(found.Author)) return;
+            CheckState known;
+            var previous = _state.Plugins.TryGetValue(job.Target.Name, out known) ? known.Maintainer : null;
+            if (string.IsNullOrWhiteSpace(previous) || SameAuthor(previous, found.Author)) job.RecordMaintainer = found.Author;
+            else job.PreviousMaintainer = previous;
         }
 
         private void Download(Job job)
@@ -579,26 +610,30 @@ namespace Oxide.Plugins
         {
             _busy = false;
             if (Retryable(code)) { Retry(job, "Download HTTP " + code); return; }
-            if (code != 200) { Fail(job, "Download failed: HTTP " + code + "; live file untouched"); return; }
+            if (code != 200) { Fail(job, "Download failed (HTTP " + code + ", live file not changed)"); return; }
             string error;
-            if (!ValidSource(job.Target, body, out error)) { Fail(job, "Rejected download: " + error); return; }
-            if (!Stage(job.Target, body, out error)) { Fail(job, "Staging failed: " + error); return; }
+            if (!ValidSource(job.Target, body, out error)) { Fail(job, "Rejected download (" + error + ")"); return; }
+            if (string.IsNullOrWhiteSpace(job.Result.Checksum))
+            { if (_config.Verbose) Puts("{0}: manifest has no checksum (size and source checks only).", job.Target.Name); }
+            else if (!ChecksumMatches(body, job.Result.Checksum)) { Fail(job, "Rejected download (checksum mismatch, live file not changed)"); return; }
+            if (!Stage(job.Target, body, job.Result.Checksum, job.PreviousMaintainer != null ? job.Result.Author : null, out error)) { Fail(job, "Staging failed (" + error + ")"); return; }
             if (job.Policy == UpdatePolicy.Install && !Apply(job.Target, out error))
-            { Fail(job, "Staged v" + job.Result.Version + ", install failed: " + error); return; }
-            var result = (job.Policy == UpdatePolicy.Install ? "Installed" : "Staged") + " v" + job.Result.Version;
+            { Fail(job, "Staged v" + job.Result.Version + " but install failed (" + error + ")"); return; }
+            var result = (job.Policy == UpdatePolicy.Install ? "Downloaded and installed" : "Downloaded and staged") + " v" + job.Result.Version;
             if (job.InstallBlockedByVersionPolicy) result += " (automatic installation of " + job.BlockedUpdateType + " updates is disabled in config)";
             if (!string.IsNullOrWhiteSpace(job.Advisory)) result += " (review required: " + job.Advisory + ")";
             Notify(job, result + ".", job.Policy == UpdatePolicy.Install ? DiscordEvent.Installed : DiscordEvent.Staged);
             Complete(job, result);
+            if (job.Policy != UpdatePolicy.Install && job.AuditId == 0) Reply(job.Caller, "ApplyHint", job.Target.Name);
         }
 
         private void Retry(Job job, string reason)
         {
             job.Attempts++;
-            if (job.Attempts > _config.MaxRetries) { Fail(job, reason + "; retry limit reached, live file untouched"); return; }
+            if (job.Attempts > _config.MaxRetries) { Fail(job, reason + " (retry limit reached, live file not changed)"); return; }
             var delay = (float)Math.Min(_config.MaxRetrySeconds, _config.InitialRetrySeconds * Math.Pow(2, job.Attempts - 1));
-            PrintWarning("{0}; retrying {1} in {2:0}s ({3}/{4}).", reason, job.Target.Name, delay, job.Attempts, _config.MaxRetries);
-            Reply(job.Caller, "Retrying", reason, delay.ToString("0"), job.Attempts, _config.MaxRetries);
+            PrintWarning("Retrying {0} in {1:0}s ({2}, attempt {3}/{4}).", job.Target.Name, delay, reason, job.Attempts, _config.MaxRetries);
+            Reply(job.Caller, "RetryingCheck", reason, delay.ToString("0"), job.Attempts, _config.MaxRetries);
             _queue.Enqueue(job); _active = "none"; Schedule(delay);
         }
 
@@ -608,10 +643,12 @@ namespace Oxide.Plugins
             _busy = false; _active = "none"; _queued.Remove(name); _results[name] = result;
             if (remember && job.Target != null)
             {
-                _state.Plugins[name] = new CheckState { CheckedUtc = DateTime.UtcNow, LocalVersion = job.Target.Version, Result = result };
+                CheckState previous;
+                var maintainer = job.RecordMaintainer ?? (_state.Plugins.TryGetValue(name, out previous) ? previous.Maintainer : null);
+                _state.Plugins[name] = new CheckState { CheckedUtc = DateTime.UtcNow, LocalVersion = job.Target.Version, Result = result, Maintainer = maintainer };
                 SaveState();
             }
-            if (_config.Verbose && job.Caller == null && !job.ErrorReported) Puts("{0}: {1}", name, result);
+            if (_config.Verbose && job.Caller == null && job.AuditId == 0 && !job.ErrorReported) Puts("{0}: {1}", name, result);
             if (job.AuditId == 0) Reply(job.Caller, "PluginResult", name, result);
             RecordAuditResult(job, result);
             Schedule(0.1f);
@@ -629,7 +666,7 @@ namespace Oxide.Plugins
         private bool FindManifestResult(PluginTarget plugin, string json, out SearchResult found, out string error)
         {
             found = default(SearchResult); error = null;
-            if (string.IsNullOrWhiteSpace(json) || IsHtml(json)) { error = "Manifest returned empty/HTML content"; return false; }
+            if (string.IsNullOrWhiteSpace(json) || IsHtml(json)) { error = string.IsNullOrWhiteSpace(json) ? "Manifest returned empty content" : "Manifest source unavailable (HTML returned, live file not changed)"; return false; }
             try
             {
                 var root = JObject.Parse(json);
@@ -653,12 +690,10 @@ namespace Oxide.Plugins
                 var authors = maintainers == null ? new string[0] : maintainers.Properties()
                     .Select(x => (string)x.Value["name"]).Where(x => !string.IsNullOrWhiteSpace(x)).ToArray();
                 var author = string.Join(" / ", authors);
-                if (!string.IsNullOrWhiteSpace(author) && !string.Equals(author, plugin.Author, StringComparison.OrdinalIgnoreCase))
-                    PrintWarning("{0}: uMod maintainer differs from local author '{1}' to '{2}'; exact manifest identity retained.", plugin.Name, plugin.Author, author);
                 var pageUrl = (string)root["url"];
                 Uri pageUri;
                 var slug = Uri.TryCreate(pageUrl, UriKind.Absolute, out pageUri) ? pageUri.AbsolutePath.Replace("/plugins/", "").Trim('/') : plugin.Name;
-                found = new SearchResult { Version = latest.Name, Url = downloadUrl, Author = author, Slug = slug };
+                found = new SearchResult { Version = latest.Name, Url = downloadUrl, Author = author, Slug = slug, Checksum = (string)latest.Value["checksum"] };
                 return true;
             }
             catch (Exception ex) { error = "Invalid manifest response: " + ex.Message; return false; }
@@ -688,7 +723,7 @@ namespace Oxide.Plugins
                 if (_config.DisableAuthorCheck || matches.Count == 1)
                 {
                     found = matches[0];
-                    PrintWarning("{0}: uMod author changed from '{1}' to '{2}'; accepted the single exact filename match.", plugin.Name, plugin.Author, found.Author);
+                    PrintWarning("{0}: uMod author changed from '{1}' to '{2}' (accepted the only exact filename match).", plugin.Name, plugin.Author, found.Author);
                     return true;
                 }
                 error = "Multiple exact filename matches were found and none matched author '" + plugin.Author + "'"; return false;
@@ -708,6 +743,27 @@ namespace Oxide.Plugins
             return error == null;
         }
 
+        // Ignores case, spacing and punctuation, and accepts the remote name anywhere in a co-author list
+        private static bool SameAuthor(string local, string remote)
+        {
+            Func<string, string> norm = s => new string((s ?? "").Where(char.IsLetterOrDigit).ToArray()).ToLowerInvariant();
+            var target = norm(remote);
+            return target.Length == 0 || norm(local).Contains(target);
+        }
+
+        // Oxide gives a decoded string, so try with and without the UTF-8 BOM
+        private static bool ChecksumMatches(string source, string expected)
+        {
+            var text = source.Length > 0 && source[0] == '\uFEFF' ? source.Substring(1) : source;
+            using (var sha1 = SHA1.Create())
+                foreach (var candidate in new[] { text, "\uFEFF" + text })
+                {
+                    var hash = BitConverter.ToString(sha1.ComputeHash(Encoding.UTF8.GetBytes(candidate))).Replace("-", "");
+                    if (string.Equals(hash, expected.Trim(), StringComparison.OrdinalIgnoreCase)) return true;
+                }
+            return false;
+        }
+
         private static bool IsHtml(string value)
         {
             var text = value.TrimStart();
@@ -715,10 +771,18 @@ namespace Oxide.Plugins
                    text.IndexOf("<title>Too Many Requests</title>", StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
-        private bool Stage(PluginTarget plugin, string source, out string error)
+        private bool Stage(PluginTarget plugin, string source, string checksum, string newMaintainer, out string error)
         {
             error = null; var destination = StagedPath(plugin.Name); var temp = destination + ".download";
-            try { Directory.CreateDirectory(StagingDirectory); File.WriteAllText(temp, source); if (File.Exists(destination)) File.Delete(destination); File.Move(temp, destination); return true; }
+            try
+            {
+                Directory.CreateDirectory(StagingDirectory); File.WriteAllText(temp, source); if (File.Exists(destination)) File.Delete(destination); File.Move(temp, destination);
+                TryDelete(StagedChecksumPath(plugin.Name));
+                if (!string.IsNullOrWhiteSpace(checksum)) File.WriteAllText(StagedChecksumPath(plugin.Name), checksum.Trim());
+                TryDelete(StagedReviewPath(plugin.Name));
+                if (!string.IsNullOrWhiteSpace(newMaintainer)) File.WriteAllText(StagedReviewPath(plugin.Name), newMaintainer);
+                return true;
+            }
             catch (Exception ex) { TryDelete(temp); error = ex.Message; return false; }
         }
 
@@ -730,6 +794,9 @@ namespace Oxide.Plugins
             {
                 var source = File.ReadAllText(staged); string validation;
                 if (!ValidSource(plugin, source, out validation)) { error = "Staged file invalid: " + validation; return false; }
+                var checksumPath = StagedChecksumPath(plugin.Name);
+                if (File.Exists(checksumPath) && !ChecksumMatches(source, File.ReadAllText(checksumPath)))
+                { error = "Staged file changed since download (checksum mismatch)"; return false; }
                 PluginTarget stagedTarget;
                 if (!TryParseTargetSource(source, staged, out stagedTarget)) { error = "Staged file metadata could not be read"; return false; }
                 var updateType = UpdateKind(stagedTarget.Version, plugin.Version);
@@ -737,14 +804,26 @@ namespace Oxide.Plugins
                 if (bulk)
                 {
                     if (PolicyFor(plugin) == UpdatePolicy.Ignore) { error = "plugin is ignored or external/private"; return false; }
+                    if (File.Exists(StagedReviewPath(plugin.Name))) { error = "maintainer changed, check the plugin page then run `apu apply " + plugin.Name + "`"; return false; }
                     bool allowed;
                     if (!_config.VersionSettings.TryGetValue(updateType, out allowed) || !allowed)
                     { error = updateType + " update requires `apu apply " + plugin.Name + "` after review"; return false; }
                 }
                 if (!ReplaceLiveFile(plugin, staged, "update", out error)) return false;
-                File.Delete(staged); return true;
+                File.Delete(staged); TryDelete(checksumPath);
+                var reviewPath = StagedReviewPath(plugin.Name);
+                if (File.Exists(reviewPath)) { RecordMaintainer(plugin.Name, File.ReadAllText(reviewPath).Trim()); TryDelete(reviewPath); }
+                return true;
             }
             catch (Exception ex) { error = ex.Message; return false; }
+        }
+
+        private void RecordMaintainer(string name, string maintainer)
+        {
+            CheckState known;
+            if (!_state.Plugins.TryGetValue(name, out known)) _state.Plugins[name] = known = new CheckState { CheckedUtc = DateTime.UtcNow };
+            known.Maintainer = maintainer;
+            SaveState();
         }
 
         private bool ReplaceLiveFile(PluginTarget plugin, string sourcePath, string reason, out string error)
@@ -799,8 +878,8 @@ namespace Oxide.Plugins
         private string StagingDirectory { get { return StoragePath(_config.StagingDirectory, "plugin_updates"); } }
         private string BackupDirectory { get { return StoragePath(_config.BackupDirectory, "plugin_backups"); } }
         private string LivePluginDirectory { get { return Path.GetFullPath(Path.GetDirectoryName(Filename) ?? Path.Combine(Interface.Oxide.RootDirectory, "oxide", "plugins")); } }
-        private string PluginConfigDirectory { get { return Path.GetFullPath(Path.Combine(LivePluginDirectory, "..", "config")); } }
-        private string StateFilePath { get { return Path.GetFullPath(Path.Combine(LivePluginDirectory, "..", "data", "AutomaticPluginUpdater.state.json")); } }
+        private string PluginConfigDirectory { get { return Interface.Oxide.ConfigDirectory; } }
+        private string StateFilePath { get { return Path.Combine(Interface.Oxide.DataDirectory, "AutomaticPluginUpdater.state.json"); } }
         private string PluginConfigPath(string pluginName) { return Path.Combine(PluginConfigDirectory, pluginName + ".json"); }
         private string PluginFilePath(Plugin plugin) { return Path.GetFullPath(Path.IsPathRooted(plugin.Filename) ? plugin.Filename : Path.Combine(LivePluginDirectory, Path.GetFileName(plugin.Filename))); }
         private bool IsPhysicalPlugin(Plugin plugin)
@@ -809,6 +888,8 @@ namespace Oxide.Plugins
             try { var path = PluginFilePath(plugin); return File.Exists(path) && IsInsideDirectory(path, LivePluginDirectory); } catch { return false; }
         }
         private string StagedPath(string name) { return Path.Combine(StagingDirectory, name + ".cs"); }
+        private string StagedChecksumPath(string name) { return Path.Combine(StagingDirectory, name + ".sha1"); }
+        private string StagedReviewPath(string name) { return Path.Combine(StagingDirectory, name + ".maintainer"); }
         private string StoragePath(string configured, string fallback)
         { var path = string.IsNullOrWhiteSpace(configured) ? fallback : configured; return Path.GetFullPath(Path.IsPathRooted(path) ? path : Path.Combine(Interface.Oxide.RootDirectory, path)); }
         private void EnsureDirectories()
@@ -834,7 +915,7 @@ namespace Oxide.Plugins
                 if (File.Exists(StateFilePath)) _state = JsonConvert.DeserializeObject<PersistentState>(File.ReadAllText(StateFilePath)) ?? new PersistentState();
                 if (_state.Plugins == null) _state.Plugins = new Dictionary<string, CheckState>(StringComparer.OrdinalIgnoreCase);
             }
-            catch (Exception ex) { PrintWarning("Could not load check history; starting fresh: " + ex.Message); _state = new PersistentState(); }
+            catch (Exception ex) { PrintWarning("Could not load check history, starting fresh (" + ex.Message + ")"); _state = new PersistentState(); }
         }
 
         private void SaveState()
@@ -859,7 +940,7 @@ namespace Oxide.Plugins
             {
                 PluginTarget target;
                 if (targets.TryGetValue(name, out target) && EnqueueTarget(target, null, true, audit.Id)) continue;
-                audit.Results.Add(new AuditResult { PluginName = name, LocalVersion = "Unknown", Result = "Plugin file unavailable after updater reload", PageUrl = "https://umod.org/plugins?query=" + Uri.EscapeDataString(name) });
+                audit.Results.Add(new AuditResult { PluginName = name, LocalVersion = "Unknown", Result = "Plugin file unavailable after updater reload", PageUrl = MarketplaceUrl });
                 saved.PendingPlugins.RemoveAll(x => string.Equals(x, name, StringComparison.OrdinalIgnoreCase));
             }
             audit.Expected = audit.Results.Count + saved.PendingPlugins.Count;
@@ -890,12 +971,12 @@ namespace Oxide.Plugins
 
         private static string VersionAdvisory(string localVersion, string remoteVersion, UpdateType type)
         {
-            if (type == UpdateType.Unknown) return "non-standard version change; verify plugin identity and release notes";
+            if (type == UpdateType.Unknown) return "non-standard version change, verify plugin identity and release notes";
             if (type != UpdateType.Major) return null;
             int localMajor, localMinor, localPatch, remoteMajor, remoteMinor, remotePatch;
             if (ParseVersion(localVersion, out localMajor, out localMinor, out localPatch) && ParseVersion(remoteVersion, out remoteMajor, out remoteMinor, out remotePatch) && remoteMajor - localMajor > 1)
-                return "large major-version jump from v" + localVersion + " to v" + remoteVersion + "; verify plugin identity and provider";
-            return "major-version change; review release notes before applying";
+                return "large major-version jump from v" + localVersion + " to v" + remoteVersion + ", verify plugin identity and provider";
+            return "major-version change, review release notes before applying";
         }
 
         private void Notify(Job job, string message, DiscordEvent eventType)
@@ -943,6 +1024,8 @@ namespace Oxide.Plugins
                 PageUrl = PluginPageUrl(job)
             };
             audit.Results.Add(auditResult);
+            if (audit.Results.Count % 10 == 0 && audit.Results.Count < audit.Expected)
+                AuditOutput(audit.Caller, string.Format("Full check progress: {0}/{1}.", audit.Results.Count, audit.Expected), false);
             if (_state.Audit != null)
             {
                 if (_state.Audit.Results == null) _state.Audit.Results = new List<AuditResult>();
@@ -965,8 +1048,46 @@ namespace Oxide.Plugins
             var completed = string.Format(lang.GetMessage(completedKey, this), audit.Results.Count);
             Reply(audit.Caller, completedKey, audit.Results.Count);
             if (audit.Caller == null) Puts(completed);
+            WriteAuditSummary(audit);
             SendAuditSummary(audit);
             if (_queue.Count == 0 && !_busy && _queueTimer == null) FlushDiscordBatch();
+        }
+
+        private void AuditOutput(IPlayer caller, string text, bool warn)
+        {
+            if (caller != null) caller.Message(ChatPrefix + text);
+            else if (warn) PrintWarning(text);
+            else Puts(text);
+        }
+
+        private static string AuditCategory(string result)
+        {
+            if (result.IndexOf("install failed", StringComparison.OrdinalIgnoreCase) >= 0) return "Failed";
+            if (result.StartsWith("Downloaded and ", StringComparison.OrdinalIgnoreCase)) result = result.Substring("Downloaded and ".Length);
+            if (result.StartsWith("Up to date", StringComparison.OrdinalIgnoreCase)) return "Up to date";
+            if (result.StartsWith("No public", StringComparison.OrdinalIgnoreCase)) return "No public manifest";
+            if (result.StartsWith("Staged", StringComparison.OrdinalIgnoreCase)) return "Staged";
+            if (result.StartsWith("Installed", StringComparison.OrdinalIgnoreCase)) return "Installed";
+            if (result.StartsWith("[Safety]", StringComparison.OrdinalIgnoreCase)) return "Blocked";
+            if (result.IndexOf(" available", StringComparison.OrdinalIgnoreCase) >= 0) return "Available";
+            return "Failed";
+        }
+
+        // Counts on one line, then only the results that need attention
+        private void WriteAuditSummary(AuditSession audit)
+        {
+            var order = new[] { "Up to date", "Staged", "Installed", "Available", "Blocked", "Failed", "No public manifest" };
+            var groups = audit.Results.GroupBy(x => AuditCategory(x.Result)).ToDictionary(x => x.Key, x => x.ToList());
+            AuditOutput(audit.Caller, string.Join(" | ", order.Where(groups.ContainsKey).Select(x => x + ": " + groups[x].Count).ToArray()), false);
+            foreach (var key in new[] { "Staged", "Installed", "Available", "Blocked", "Failed" })
+            {
+                if (!groups.ContainsKey(key)) continue;
+                foreach (var x in groups[key].OrderBy(x => x.PluginName))
+                    AuditOutput(audit.Caller, string.Format("  {0} {1} v{2}: {3}", key.ToUpperInvariant(), x.PluginName, x.LocalVersion,
+                        key == "Blocked" ? x.Result.Substring("[Safety] ".Length) : x.Result), key == "Blocked" || key == "Failed");
+            }
+            if (groups.ContainsKey("No public manifest"))
+                AuditOutput(audit.Caller, "  No public manifest (paid, private or unpublished): " + string.Join(", ", groups["No public manifest"].Select(x => x.PluginName).OrderBy(x => x).ToArray()), false);
         }
 
         private void SendAuditSummary(AuditSession audit)
@@ -1003,6 +1124,7 @@ namespace Oxide.Plugins
 
         private static string AuditIcon(string result)
         {
+            if (result.StartsWith("Downloaded and ", StringComparison.OrdinalIgnoreCase)) result = result.Substring("Downloaded and ".Length);
             if (result.StartsWith("Up to date", StringComparison.OrdinalIgnoreCase)) return "✅";
             if (result.StartsWith("Staged", StringComparison.OrdinalIgnoreCase)) return "📦";
             if (result.StartsWith("Installed", StringComparison.OrdinalIgnoreCase)) return "⬆️";
@@ -1018,9 +1140,8 @@ namespace Oxide.Plugins
 
         private string PluginPageUrl(Job job)
         {
-            if (!string.IsNullOrWhiteSpace(job.Result.Slug)) return "https://umod.org/plugins/" + job.Result.Slug.Trim('/');
-            var title = job.Target == null ? "" : (string.IsNullOrWhiteSpace(job.Target.Title) ? job.Target.Name : job.Target.Title);
-            return "https://umod.org/plugins?query=" + Uri.EscapeDataString(title);
+            if (!string.IsNullOrWhiteSpace(job.Result.Slug)) return string.Format(ResourcePageUrl, Uri.EscapeDataString(job.Result.Slug.Trim('/')));
+            return MarketplaceUrl;
         }
 
         private void FlushDiscordBatch()
@@ -1072,8 +1193,9 @@ namespace Oxide.Plugins
 
         private static string ReleaseNotesLink(string pageUrl)
         {
-            if (string.IsNullOrWhiteSpace(pageUrl) || pageUrl.IndexOf("/plugins?", StringComparison.OrdinalIgnoreCase) >= 0) return "";
-            return " • [Review release notes](" + pageUrl.TrimEnd('/') + "/updates)";
+            // OxideMod shows the changelog on the resource page itself
+            if (string.IsNullOrWhiteSpace(pageUrl) || string.Equals(pageUrl, MarketplaceUrl, StringComparison.OrdinalIgnoreCase)) return "";
+            return " • [Review release notes](" + pageUrl + ")";
         }
 
         private static string EventIcon(DiscordEvent value)
@@ -1124,7 +1246,7 @@ namespace Oxide.Plugins
         private enum UpdatePolicy { Ignore, Notify, Stage, Install }
         private enum UpdateType { Backward, Minor, Patch, Major, Unknown }
         private enum DiscordEvent { Available, Staged, Installed, Failure, Blocked }
-        private class Job { public PluginTarget Target; public IPlayer Caller; public UpdatePolicy Policy; public bool InstallBlockedByVersionPolicy; public bool ErrorReported; public bool VersionMismatchReported; public bool UseLegacySearch; public string Advisory; public UpdateType BlockedUpdateType; public int Attempts; public int SearchAttempt; public int AuditId; public SearchResult Result; }
+        private class Job { public PluginTarget Target; public IPlayer Caller; public UpdatePolicy Policy; public bool InstallBlockedByVersionPolicy; public bool ErrorReported; public bool VersionMismatchReported; public bool UseLegacySearch; public string Advisory; public UpdateType BlockedUpdateType; public int Attempts; public int SearchAttempt; public int AuditId; public SearchResult Result; public string PreviousMaintainer; public string RecordMaintainer; }
         private class PluginTarget
         {
             public Plugin Plugin; public string Name; public string Title; public string Author; public string Version; public string LoadedVersion; public string FilePath;
@@ -1133,13 +1255,14 @@ namespace Oxide.Plugins
         }
         private class PersistentState { public Dictionary<string, CheckState> Plugins = new Dictionary<string, CheckState>(StringComparer.OrdinalIgnoreCase); public PersistentAudit Audit; }
         private class PersistentAudit { public DateTime StartedUtc; public List<string> PendingPlugins = new List<string>(); public List<AuditResult> Results = new List<AuditResult>(); }
-        private class CheckState { public DateTime CheckedUtc; public string LocalVersion; public string Result; }
+        private class CheckState { public DateTime CheckedUtc; public string LocalVersion; public string Result; public string Maintainer; }
         private struct SearchResult
         {
             [JsonProperty("latest_release_version")] public string Version;
             [JsonProperty("download_url")] public string Url;
             [JsonProperty("author")] public string Author;
             [JsonProperty("slug")] public string Slug;
+            [JsonProperty("latest_release_version_checksum")] public string Checksum;
         }
         private class DiscordNotice { public string PluginName; public string LocalAuthor; public string RemoteAuthor; public string LocalVersion; public string RemoteVersion; public string Message; public string Advisory; public string PageUrl; public DiscordEvent Event; }
         private class AuditSession { public int Id; public int Expected; public IPlayer Caller; public DateTime StartedUtc; public List<AuditResult> Results = new List<AuditResult>(); }
@@ -1273,7 +1396,7 @@ namespace Oxide.Plugins
                 if (raw["Configuration Version"] != null || raw["Checks and Scheduling"] != null) _config = raw.ToObject<ConfigData>();
                 else { _config = MigrateLegacy(raw.ToObject<LegacyConfig>()); PrintWarning("Migrated the legacy configuration to the grouped v2 format."); }
             }
-            catch (Exception ex) { PrintError("Config error ({0}); using safe defaults.", ex.Message); _config = ConfigData.Defaults(); }
+            catch (Exception ex) { PrintError("Config error, using safe defaults ({0}).", ex.Message); _config = ConfigData.Defaults(); }
             MergeDefaults(); SaveConfig();
         }
         private ConfigData MigrateLegacy(LegacyConfig old)
