@@ -19,7 +19,7 @@ using Oxide.Core.Plugins;
 
 namespace Oxide.Plugins
 {
-    [Info("Automatic Plugin Updater", "birthdates / Mr_Padingy", "2.1.0")]
+    [Info("Automatic Plugin Updater", "birthdates / Mr_Padingy", "2.1.1")]
     [Description("Safely checks, stages, and installs updates for OxideMod plugins.")]
     public class AutomaticPluginUpdater : CovalencePlugin
     {
@@ -28,6 +28,7 @@ namespace Oxide.Plugins
         private const string LegacySearchUrl = "https://umod.org/plugins/search.json?query={0}&page=1&sort=title&sortdir=asc";
         private const string ResourcePageUrl = "https://oxidemod.com/resources/{0}";
         private const string MarketplaceUrl = "https://oxidemod.com/marketplace/plugins";
+        private const string ProjectUrl = "https://github.com/mr-padingy/AutomaticPluginUpdater";
         private const string Permission = "automaticpluginupdater.update";
         private const string ChatPrefix = "[Automatic Plugin Updater] ";
         private readonly Queue<Job> _queue = new Queue<Job>();
@@ -431,9 +432,20 @@ namespace Oxide.Plugins
             target = null;
             try
             {
-                return TryParseTargetSource(File.ReadAllText(file), file, out target);
+                return TryParseTargetSource(ReadHead(file, 65536), file, out target) || TryParseTargetSource(File.ReadAllText(file), file, out target);
             }
             catch { return false; }
+        }
+
+        // [Info] sits near the top, so avoid reading large plugins in full
+        private static string ReadHead(string file, int maxChars)
+        {
+            using (var reader = new StreamReader(file, Encoding.UTF8, true))
+            {
+                var buffer = new char[maxChars];
+                var read = reader.ReadBlock(buffer, 0, maxChars);
+                return new string(buffer, 0, read);
+            }
         }
 
         private bool TryParseTargetSource(string source, string file, out PluginTarget target)
@@ -453,13 +465,18 @@ namespace Oxide.Plugins
             return EnqueueTarget(TargetFromLoaded(plugin), caller, force);
         }
 
+        private static bool IsMissingManifest(string result)
+        {
+            return !string.IsNullOrEmpty(result) && result.StartsWith("No public", StringComparison.OrdinalIgnoreCase);
+        }
+
         private bool EnqueueTarget(PluginTarget plugin, IPlayer caller = null, bool force = false, int auditId = 0)
         {
             if (!_ready || plugin == null || string.Equals(Path.GetFullPath(plugin.FilePath), Path.GetFullPath(Filename), StringComparison.OrdinalIgnoreCase)) return false;
             CheckState recent;
             if (!force && _state.Plugins.TryGetValue(plugin.Name, out recent) &&
                 string.Equals(recent.LocalVersion, plugin.Version, StringComparison.OrdinalIgnoreCase) &&
-                DateTime.UtcNow - recent.CheckedUtc < TimeSpan.FromMinutes(_config.MinimumRecheckMinutes))
+                DateTime.UtcNow - recent.CheckedUtc < (IsMissingManifest(recent.Result) ? TimeSpan.FromDays(_config.MissingManifestRecheckDays) : TimeSpan.FromMinutes(_config.MinimumRecheckMinutes)))
             {
                 _lastRecentSkips++;
                 return false;
@@ -501,7 +518,7 @@ namespace Oxide.Plugins
             }
             if (job.AuditId == 0) Reply(job.Caller, "Checking", job.Target.Name, job.Target.Version, job.Target.IsLoaded ? "loaded" : "unloaded", job.Policy);
             if (_config.Verbose && job.Caller == null && job.AuditId == 0) Puts("Checking {0} v{1} ({2}, {3}, source: {4}).", job.Target.Name, job.Target.Version, job.Target.IsLoaded ? "loaded" : "unloaded", job.Policy, job.UseLegacySearch ? "legacy search" : "static manifest");
-            webrequest.Enqueue(url, "", (code, body) => SearchComplete(job, code, body), this, RequestMethod.GET);
+            webrequest.Enqueue(url, "", (code, body) => SearchComplete(job, code, body), this, RequestMethod.GET, RequestHeaders);
         }
 
         private void SearchComplete(Job job, int code, string body)
@@ -600,10 +617,16 @@ namespace Oxide.Plugins
             else job.PreviousMaintainer = previous;
         }
 
+        // Identifies the plugin so the host can see and contact us about its traffic
+        private Dictionary<string, string> RequestHeaders
+        {
+            get { return new Dictionary<string, string> { { "User-Agent", "AutomaticPluginUpdater/" + Version + " (+" + ProjectUrl + ")" } }; }
+        }
+
         private void Download(Job job)
         {
             _busy = true; _active = job.Target.Name; _lastRequest = DateTime.UtcNow;
-            webrequest.Enqueue(job.Result.Url, "", (code, body) => DownloadComplete(job, code, body), this, RequestMethod.GET);
+            webrequest.Enqueue(job.Result.Url, "", (code, body) => DownloadComplete(job, code, body), this, RequestMethod.GET, RequestHeaders);
         }
 
         private void DownloadComplete(Job job, int code, string body)
@@ -1287,6 +1310,7 @@ namespace Oxide.Plugins
             [JsonIgnore] public bool RoutineChecks { get { return Schedule.RoutineChecks; } }
             [JsonIgnore] public float RoutineMinutes { get { return Schedule.RoutineMinutes; } }
             [JsonIgnore] public float MinimumRecheckMinutes { get { return Schedule.MinimumRecheckMinutes; } }
+            [JsonIgnore] public float MissingManifestRecheckDays { get { return Schedule.MissingManifestRecheckDays; } }
             [JsonIgnore] public List<string> BlacklistedPlugins { get { return Policies.IgnoredPlugins; } }
             [JsonIgnore] public List<string> BlacklistedAuthors { get { return Policies.IgnoredAuthors; } }
             [JsonIgnore] public bool NotifyBlacklisted { get { return Policies.NotifyIgnored; } }
@@ -1316,6 +1340,7 @@ namespace Oxide.Plugins
             [JsonProperty("Enable routine checks")] public bool RoutineChecks = false;
             [JsonProperty("Routine check interval (minutes)")] public float RoutineMinutes = 1440f;
             [JsonProperty("Minimum minutes before rechecking the same local version")] public float MinimumRecheckMinutes = 720f;
+            [JsonProperty("Days before rechecking plugins with no public manifest")] public float MissingManifestRecheckDays = 7f;
         }
         private class PolicyConfig
         {
@@ -1423,6 +1448,7 @@ namespace Oxide.Plugins
             if(string.IsNullOrWhiteSpace(_config.Storage.StagingDirectory))_config.Storage.StagingDirectory=d.Storage.StagingDirectory; if(string.IsNullOrWhiteSpace(_config.Storage.BackupDirectory))_config.Storage.BackupDirectory=d.Storage.BackupDirectory;
             if(_config.Storage.BackupsToKeep<1)_config.Storage.BackupsToKeep=d.Storage.BackupsToKeep; if(_config.Schedule.RoutineMinutes<5)_config.Schedule.RoutineMinutes=d.Schedule.RoutineMinutes;
             if(_config.Schedule.MinimumRecheckMinutes<0)_config.Schedule.MinimumRecheckMinutes=d.Schedule.MinimumRecheckMinutes;
+            if(_config.Schedule.MissingManifestRecheckDays<0)_config.Schedule.MissingManifestRecheckDays=d.Schedule.MissingManifestRecheckDays;
             if(_config.Network.RequestSeconds<1)_config.Network.RequestSeconds=d.Network.RequestSeconds; if(_config.Network.MaxRetries<1)_config.Network.MaxRetries=d.Network.MaxRetries;
             if(_config.Network.InitialRetrySeconds<1)_config.Network.InitialRetrySeconds=d.Network.InitialRetrySeconds; if(_config.Network.MaxRetrySeconds<_config.Network.InitialRetrySeconds)_config.Network.MaxRetrySeconds=d.Network.MaxRetrySeconds;
             if(_config.Network.MinBytes<1)_config.Network.MinBytes=d.Network.MinBytes; if(_config.Network.MaxBytes<_config.Network.MinBytes)_config.Network.MaxBytes=d.Network.MaxBytes;

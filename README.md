@@ -6,7 +6,7 @@ It scans top-level `.cs` files in `oxide/plugins`, allowing it to find loaded, u
 
 Version 2 has been reworked for safe staging, rate-limited requests, backups, rollback, persistent check history, and grouped Discord reports.
 
-Current release: **2.1.0**
+Current release: **2.1.1**
 
 > Version 2 rework maintained by **Mr_Padingy**, based on the original GPL-3.0 plugin by **birthdates**.
 
@@ -17,6 +17,8 @@ Current release: **2.1.0**
 - Excludes plugin subdirectories such as `oxide/plugins/disabled`
 - Uses the public static plugin manifests instead of website searches by default
 - Uses a serialised request queue with configurable spacing and retries
+- Identifies its requests with an `AutomaticPluginUpdater/<version>` User-Agent
+- Rechecks plugins with no public manifest only every 7 days on automatic checks
 - Disables automatic website polling by default
 - Adds random timing jitter to opt-in routine checks
 - Handles HTTP `429`, server errors, and temporary network failures

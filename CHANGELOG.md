@@ -1,5 +1,11 @@
 # Changelog
 
+## 2.1.1
+
+- Requests now identify themselves with an `AutomaticPluginUpdater/<version>` User-Agent and a link to the project.
+- Automatic checks wait 7 days before rechecking plugins with no public manifest. Configurable, and manual checks are unaffected.
+- Faster plugin scanning, as only the start of each file is read to find its `[Info]` attribute.
+
 ## 2.1.0
 
 - Updated for the OxideMod launch. Plugin and release notes links now open `oxidemod.com/resources/<slug>`.
